@@ -1,5 +1,9 @@
 import hashlib
+import json
 import math
+import os
+import re
+import urllib.request
 from pathlib import Path
 
 import cv2
@@ -7,6 +11,10 @@ import numpy as np
 import streamlit as st
 import torch
 from PIL import Image, ImageOps
+
+# Optional: paste direct GitHub Release download URLs here, or leave "" to auto-detect from your public repo
+BEAUTY_MODEL_URL = ""
+DEEPLIFT_MODEL_URL = ""
 
 DISPLAY_SIZE = 448
 ZONE_STARTS = [32, 72, 112, 152]
@@ -16,6 +24,7 @@ IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 WHITE_NORM = (1.0 - IMAGENET_MEAN) / IMAGENET_STD
 
+MODEL_CACHE_DIR = Path("/tmp/facerater_models")
 
 st.set_page_config(
     page_title="SCUT-FBP5500 Face Rater",
@@ -24,52 +33,139 @@ st.set_page_config(
 )
 
 
-def find_model_file(candidates):
-    search_dirs = [Path("."), Path("assets"), Path("models"), Path("app/src/main/assets")]
+def get_secret_or_env(key: str, default: str = "") -> str:
+    val = os.environ.get(key, "")
+    if val:
+        return val.strip()
+    try:
+        if key in st.secrets:
+            return str(st.secrets[key]).strip()
+    except Exception:
+        pass
+    return default
+
+
+def detect_github_repo():
+    git_cfg = Path(".git/config")
+    if not git_cfg.is_file():
+        return None, None
+    try:
+        text = git_cfg.read_text(encoding="utf-8", errors="ignore")
+        m = re.search(r"github\.com[:/]([^/\s]+)/([^/\s.]+)", text)
+        if m:
+            return m.group(1), m.group(2)
+    except Exception:
+        pass
+    return None, None
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def discover_release_urls():
+    owner, repo = detect_github_repo()
+    if not owner or not repo:
+        return {}
+
+    found = {}
+    endpoints = [
+        f"https://api.github.com/repos/{owner}/{repo}/releases/latest",
+        f"https://api.github.com/repos/{owner}/{repo}/releases",
+    ]
+    for url in endpoints:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "facerater-streamlit"})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            releases = [data] if isinstance(data, dict) else data
+            for rel in releases:
+                for asset in rel.get("assets", []):
+                    name = asset.get("name", "")
+                    dl = asset.get("browser_download_url", "")
+                    if name and dl and name not in found:
+                        found[name] = dl
+            if found:
+                break
+        except Exception:
+            continue
+    return found
+
+
+def find_local_model(candidates):
+    search_dirs = [Path("."), Path("assets"), Path("models"), MODEL_CACHE_DIR]
     for folder in search_dirs:
         for name in candidates:
             p = folder / name
-            if p.is_file():
+            if p.is_file() and p.stat().st_size > 1_000_000:
                 return p
     return None
 
 
-def load_torch_mobile_or_jit(path: Path):
+def download_file_with_progress(url: str, dest: Path, label: str):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(dest.suffix + ".tmp")
+    bar = st.progress(0.0, text=f"Downloading {label}...")
     try:
-        model = torch.jit.load(str(path), map_location="cpu")
+        req = urllib.request.Request(url, headers={"User-Agent": "facerater-streamlit"})
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            total = int(resp.headers.get("Content-Length", "0") or 0)
+            downloaded = 0
+            chunk_size = 1024 * 256
+            with open(tmp, "wb") as f:
+                while True:
+                    chunk = resp.read(chunk_size)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    downloaded += len(chunk)
+                    if total > 0:
+                        pct = min(1.0, downloaded / float(total))
+                        mb_done = downloaded / (1024 * 1024)
+                        mb_tot = total / (1024 * 1024)
+                        bar.progress(pct, text=f"Downloading {label}: {mb_done:.1f} / {mb_tot:.1f} MB")
+        if tmp.stat().st_size < 1_000_000:
+            raise RuntimeError(f"Downloaded file for {label} was too small (check Release URL).")
+        tmp.replace(dest)
+    finally:
+        bar.empty()
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except Exception:
+                pass
+
+
+def ensure_model_path(candidates, explicit_url: str, secret_key: str, label: str):
+    local = find_local_model(candidates)
+    if local is not None:
+        return local
+
+    url = explicit_url.strip() or get_secret_or_env(secret_key)
+    if not url:
+        rel_urls = discover_release_urls()
+        for name in candidates:
+            if name in rel_urls:
+                url = rel_urls[name]
+                break
+
+    if not url:
+        return None
+
+    dest = MODEL_CACHE_DIR / candidates[0]
+    download_file_with_progress(url, dest, label)
+    return dest
+
+
+@st.cache_resource(show_spinner="Loading PyTorch model into memory...")
+def load_torch_model_cached(path_str: str):
+    try:
+        model = torch.jit.load(path_str, map_location="cpu")
     except Exception:
-        model = torch.jit._load_for_lite_interpreter(str(path))
+        model = torch.jit._load_for_lite_interpreter(path_str)
     if hasattr(model, "eval"):
         try:
             model.eval()
         except Exception:
             pass
     return model
-
-
-@st.cache_resource(show_spinner="Loading SCUT-FBP5500 AI model(s)...")
-def load_models():
-    beauty_path = find_model_file(["scut_beauty.mp3", "scut_beauty.ptl", "scut_beauty.pt"])
-    blaze_path = find_model_file(["blazeface.mp3", "blazeface.ptl", "blazeface.pt"])
-    seg_path = find_model_file(["selfie_seg.mp3", "selfie_seg.ptl", "selfie_seg.pt"])
-    dl_path = find_model_file(["scut_deeplift.mp3", "scut_deeplift.ptl", "scut_deeplift.pt"])
-
-    if beauty_path is None:
-        return None
-
-    models = {
-        "beauty": load_torch_mobile_or_jit(beauty_path),
-        "blaze": load_torch_mobile_or_jit(blaze_path) if blaze_path else None,
-        "seg": load_torch_mobile_or_jit(seg_path) if seg_path else None,
-        "deeplift": load_torch_mobile_or_jit(dl_path) if dl_path else None,
-        "paths": {
-            "beauty": str(beauty_path),
-            "blaze": str(blaze_path) if blaze_path else None,
-            "seg": str(seg_path) if seg_path else None,
-            "deeplift": str(dl_path) if dl_path else None,
-        },
-    }
-    return models
 
 
 def center_square_crop(rgb: np.ndarray, size: int = DISPLAY_SIZE) -> np.ndarray:
@@ -142,7 +238,6 @@ def align_with_opencv(rgb: np.ndarray):
     if len(faces) == 0:
         return center_square_crop(rgb), "Center crop applied"
 
-    # Pick largest detected face and pad to match SCUT-FBP5500 portrait framing
     x, y, fw, fh = max(faces, key=lambda box: box[2] * box[3])
     h, w = rgb.shape[:2]
     size = int(max(fw, fh) * 1.55)
@@ -215,18 +310,17 @@ def forward_score_only(beauty_model, input_tensor: torch.Tensor) -> float:
         return float(out.detach().cpu().reshape(-1)[0].item())
 
 
-def compute_deeplift_or_occlusion(models, orig_tensor: torch.Tensor, blur_tensor: torch.Tensor):
-    if models["deeplift"] is not None:
+def compute_deeplift_or_occlusion(beauty_model, deeplift_model, orig_tensor: torch.Tensor, blur_tensor: torch.Tensor):
+    if deeplift_model is not None:
         with torch.no_grad():
-            s_orig_t, s_blur_t, raw_map_t = models["deeplift"](orig_tensor, blur_tensor)
+            s_orig_t, s_blur_t, raw_map_t = deeplift_model(orig_tensor, blur_tensor)
         s_orig = float(s_orig_t.detach().cpu().reshape(-1)[0].item())
         s_blur = float(s_blur_t.detach().cpu().reshape(-1)[0].item())
         raw_map = raw_map_t.detach().cpu().numpy().reshape(224, 224).astype(np.float32)
         method_name = "DeepLIFT"
     else:
-        # Fallback when only scut_beauty.mp3 is present: 4x4 zone blur-occlusion sensitivity
-        s_orig = forward_score_only(models["beauty"], orig_tensor)
-        s_blur = forward_score_only(models["beauty"], blur_tensor)
+        s_orig = forward_score_only(beauty_model, orig_tensor)
+        s_blur = forward_score_only(beauty_model, blur_tensor)
         raw_map = np.zeros((224, 224), dtype=np.float32)
         for y0 in ZONE_STARTS:
             for x0 in ZONE_STARTS:
@@ -234,7 +328,7 @@ def compute_deeplift_or_occlusion(models, orig_tensor: torch.Tensor, blur_tensor
                 patched[:, :, y0 : y0 + ZONE_SIZE, x0 : x0 + ZONE_SIZE] = blur_tensor[
                     :, :, y0 : y0 + ZONE_SIZE, x0 : x0 + ZONE_SIZE
                 ]
-                occ_score = forward_score_only(models["beauty"], patched)
+                occ_score = forward_score_only(beauty_model, patched)
                 delta = s_orig - occ_score
                 raw_map[y0 : y0 + ZONE_SIZE, x0 : x0 + ZONE_SIZE] = delta / float(ZONE_SIZE * ZONE_SIZE)
         method_name = "4x4 Zone Sensitivity"
@@ -340,23 +434,35 @@ def interpret_score(score: float):
 
 # ---------------- UI ----------------
 st.title("SCUT-FBP5500 Face Rater")
-st.caption("1.00 – 5.00 attractiveness scoring with adjustable heatmap region blur")
+st.caption("1.00 – 5.00 attractiveness scoring with DeepLIFT & adjustable region blur")
 
-models = load_models()
-if models is None:
+beauty_path = ensure_model_path(
+    ["scut_beauty.ptl", "scut_beauty.mp3", "scut_beauty.pt"],
+    BEAUTY_MODEL_URL,
+    "BEAUTY_MODEL_URL",
+    "scut_beauty.ptl",
+)
+if beauty_path is None:
     st.error(
-        "Could not find `scut_beauty.mp3` (or `.ptl`/`.pt`) in `.`, `assets/`, or `models/`. "
-        "Add your SCUT-FBP5500 model file to the GitHub repository and redeploy."
+        "Could not auto-find `scut_beauty.ptl`. Paste the Release download link into `BEAUTY_MODEL_URL` "
+        "at the top of `app.py` (or add `BEAUTY_MODEL_URL` in Streamlit Secrets)."
     )
     st.stop()
+
+beauty_model = load_torch_model_cached(str(beauty_path))
+
+blaze_local = find_local_model(["blazeface.ptl", "blazeface.mp3", "blazeface.pt"])
+seg_local = find_local_model(["selfie_seg.ptl", "selfie_seg.mp3", "selfie_seg.pt"])
+blaze_model = load_torch_model_cached(str(blaze_local)) if blaze_local else None
+seg_model = load_torch_model_cached(str(seg_local)) if seg_local else None
 
 with st.sidebar:
     st.subheader("Options")
     auto_align = st.checkbox("Auto-align / crop face", value=True)
     use_bg_removal = st.checkbox(
         "Remove background (MODNet)",
-        value=models["seg"] is not None,
-        disabled=models["seg"] is None,
+        value=seg_model is not None,
+        disabled=seg_model is None,
     )
     blur_radius = st.slider(
         "Heatmap Region Blur (px)",
@@ -366,14 +472,6 @@ with st.sidebar:
         help="0 = Raw unblurred regions; higher values smooth the heatmap.",
     )
     st.caption(f"Blur: **{'Off (0px)' if blur_radius == 0 else f'{blur_radius}px'}**")
-
-    st.divider()
-    st.caption(
-        "Loaded: `scut_beauty`"
-        + (" • `blazeface`" if models["blaze"] else "")
-        + (" • `selfie_seg`" if models["seg"] else "")
-        + (" • `scut_deeplift`" if models["deeplift"] else "")
-    )
 
 tab_upload, tab_cam = st.tabs(["🖼️ Upload Photo", "📸 Camera"])
 with tab_upload:
@@ -394,16 +492,16 @@ if st.session_state.get("img_key") != img_key:
     rgb = np.array(pil_img)
 
     if auto_align:
-        if models["blaze"] is not None:
-            aligned, align_status = align_with_blazeface(rgb, models["blaze"])
+        if blaze_model is not None:
+            aligned, align_status = align_with_blazeface(rgb, blaze_model)
         else:
             aligned, align_status = align_with_opencv(rgb)
     else:
         aligned = center_square_crop(rgb)
         align_status = "Center crop applied"
 
-    if use_bg_removal and models["seg"] is not None:
-        preview_rgb, alpha_display, alpha_224 = segment_portrait(aligned, models["seg"])
+    if use_bg_removal and seg_model is not None:
+        preview_rgb, alpha_display, alpha_224 = segment_portrait(aligned, seg_model)
     else:
         preview_rgb = aligned
         alpha_display = np.ones((DISPLAY_SIZE, DISPLAY_SIZE), dtype=np.float32)
@@ -411,7 +509,7 @@ if st.session_state.get("img_key") != img_key:
 
     orig_tensor = to_imagenet_tensor(preview_rgb)
     blur_tensor = build_masked_blur_tensor(orig_tensor, alpha_224, radius=12)
-    raw_score = forward_score_only(models["beauty"], orig_tensor)
+    raw_score = forward_score_only(beauty_model, orig_tensor)
     clamped = round(max(1.0, min(5.0, raw_score)), 2)
 
     st.session_state["img_key"] = img_key
@@ -433,15 +531,19 @@ tier_name, tier_note, tier_color = interpret_score(clamped)
 col_img, col_score = st.columns([1.1, 1])
 
 with col_img:
-    show_hm = st.toggle(
-        "🔬 Show Attribution Heatmap" if models["deeplift"] else "🔬 Show 4×4 Zone Sensitivity",
-        value=False,
-    )
+    show_hm = st.toggle("🔬 Show DeepLIFT Heatmap", value=False)
     if show_hm:
         if st.session_state["attrib"] is None:
+            dl_path = ensure_model_path(
+                ["scut_deeplift.ptl", "scut_deeplift.mp3", "scut_deeplift.pt"],
+                DEEPLIFT_MODEL_URL,
+                "DEEPLIFT_MODEL_URL",
+                "scut_deeplift.ptl",
+            )
+            dl_model = load_torch_model_cached(str(dl_path)) if dl_path else None
             with st.spinner("Computing attribution map..."):
                 st.session_state["attrib"] = compute_deeplift_or_occlusion(
-                    models, st.session_state["orig_tensor"], st.session_state["blur_tensor"]
+                    beauty_model, dl_model, st.session_state["orig_tensor"], st.session_state["blur_tensor"]
                 )
         attrib = st.session_state["attrib"]
         hm_img = render_heatmap_overlay(
