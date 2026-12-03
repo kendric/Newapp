@@ -3,7 +3,10 @@ import json
 import math
 import os
 import re
+import sys
+import threading
 import urllib.request
+import uuid
 from pathlib import Path
 
 import cv2
@@ -31,6 +34,11 @@ st.set_page_config(
     page_icon="✨",
     layout="centered",
 )
+
+
+@st.cache_resource
+def get_download_lock():
+    return threading.Lock()
 
 
 def get_secret_or_env(key: str, default: str = "") -> str:
@@ -101,7 +109,7 @@ def find_local_model(candidates):
 
 def download_file_with_progress(url: str, dest: Path, label: str):
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_suffix(dest.suffix + ".tmp")
+    tmp = dest.with_name(f"{dest.name}.{uuid.uuid4().hex[:8]}.tmp")
     bar = st.progress(0.0, text=f"Downloading {label}...")
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "facerater-streamlit"})
@@ -121,7 +129,7 @@ def download_file_with_progress(url: str, dest: Path, label: str):
                         mb_done = downloaded / (1024 * 1024)
                         mb_tot = total / (1024 * 1024)
                         bar.progress(pct, text=f"Downloading {label}: {mb_done:.1f} / {mb_tot:.1f} MB")
-        if tmp.stat().st_size < 1_000_000:
+        if not tmp.is_file() or tmp.stat().st_size < 1_000_000:
             raise RuntimeError(f"Downloaded file for {label} was too small (check Release URL).")
         tmp.replace(dest)
     finally:
@@ -138,34 +146,56 @@ def ensure_model_path(candidates, explicit_url: str, secret_key: str, label: str
     if local is not None:
         return local
 
-    url = explicit_url.strip() or get_secret_or_env(secret_key)
-    if not url:
-        rel_urls = discover_release_urls()
-        for name in candidates:
-            if name in rel_urls:
-                url = rel_urls[name]
-                break
+    with get_download_lock():
+        local = find_local_model(candidates)
+        if local is not None:
+            return local
 
-    if not url:
-        return None
+        url = explicit_url.strip() or get_secret_or_env(secret_key)
+        if not url:
+            rel_urls = discover_release_urls()
+            for name in candidates:
+                if name in rel_urls:
+                    url = rel_urls[name]
+                    break
 
-    dest = MODEL_CACHE_DIR / candidates[0]
-    download_file_with_progress(url, dest, label)
-    return dest
+        if not url:
+            return None
+
+        dest = MODEL_CACHE_DIR / candidates[0]
+        download_file_with_progress(url, dest, label)
+        return dest
 
 
 @st.cache_resource(show_spinner="Loading PyTorch model into memory...")
 def load_torch_model_cached(path_str: str):
+    errors = []
+
+    # 1. PyTorch Mobile Lite Interpreter (.ptl)
+    try:
+        from torch.jit.mobile import _load_for_lite_interpreter
+        model = _load_for_lite_interpreter(path_str)
+        return model
+    except Exception as e:
+        errors.append(f"torch.jit.mobile._load_for_lite_interpreter: {e}")
+
+    # 2. C++ Lite Interpreter fallback
+    try:
+        model = torch._C._load_for_lite_interpreter(path_str, torch.device("cpu"))
+        return model
+    except Exception as e:
+        errors.append(f"torch._C._load_for_lite_interpreter: {e}")
+
+    # 3. Full TorchScript fallback
     try:
         model = torch.jit.load(path_str, map_location="cpu")
-    except Exception:
-        model = torch.jit._load_for_lite_interpreter(path_str)
-    if hasattr(model, "eval"):
-        try:
+        if hasattr(model, "eval"):
             model.eval()
-        except Exception:
-            pass
-    return model
+        return model
+    except Exception as e:
+        errors.append(f"torch.jit.load: {e}")
+
+    raise RuntimeError(" | ".join(errors))
 
 
 def center_square_crop(rgb: np.ndarray, size: int = DISPLAY_SIZE) -> np.ndarray:
@@ -449,7 +479,16 @@ if beauty_path is None:
     )
     st.stop()
 
-beauty_model = load_torch_model_cached(str(beauty_path))
+try:
+    beauty_model = load_torch_model_cached(str(beauty_path))
+except Exception as e:
+    st.error(
+        f"Failed to load `scut_beauty.ptl` on Python {sys.version.split()[0]} / PyTorch {torch.__version__}.\n\n"
+        f"Details: `{e}`\n\n"
+        "If it mentions `xnnpack.Conv2dOpContext`, redeploy with **Python 3.12** in Streamlit Cloud "
+        "Advanced Settings and pin `torch==2.5.1` in `requirements.txt`."
+    )
+    st.stop()
 
 blaze_local = find_local_model(["blazeface.ptl", "blazeface.mp3", "blazeface.pt"])
 seg_local = find_local_model(["selfie_seg.ptl", "selfie_seg.mp3", "selfie_seg.pt"])
@@ -540,7 +579,12 @@ with col_img:
                 "DEEPLIFT_MODEL_URL",
                 "scut_deeplift.ptl",
             )
-            dl_model = load_torch_model_cached(str(dl_path)) if dl_path else None
+            dl_model = None
+            if dl_path is not None:
+                try:
+                    dl_model = load_torch_model_cached(str(dl_path))
+                except Exception as dl_err:
+                    st.warning(f"DeepLIFT model failed to load, using 4x4 occlusion fallback: {dl_err}")
             with st.spinner("Computing attribution map..."):
                 st.session_state["attrib"] = compute_deeplift_or_occlusion(
                     beauty_model, dl_model, st.session_state["orig_tensor"], st.session_state["blur_tensor"]
