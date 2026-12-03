@@ -1,5 +1,5 @@
 --extra-index-url https://download.pytorch.org/whl/cpu
-streamlit>=1.35.0
+streamlit>=1.40.0
 torch>=2.2.0
 numpy>=1.26.0
 pillow>=10.0.0
